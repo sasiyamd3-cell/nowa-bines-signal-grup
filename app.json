@@ -1,0 +1,33 @@
+{
+  "name": "NOVA SIGNALS",
+  "description": "WhatsApp crypto signal scanner with MongoDB auth and QR pairing",
+  "keywords": ["nodejs", "baileys", "mongodb", "whatsapp", "crypto"],
+  "env": {
+    "MONGODB_URI": {
+      "description": "MongoDB Atlas connection string",
+      "required": true
+    },
+    "OWNER_NUMBER": {
+      "description": "Owner WhatsApp number with country code (no +)",
+      "required": true
+    },
+    "ENABLE_FUTURES": {
+      "description": "Set true only if Binance Futures is not blocked (451)",
+      "value": "false"
+    },
+    "SCAN_INTERVAL": {
+      "description": "Scan interval in milliseconds",
+      "value": "60000"
+    },
+    "RESET_AUTH": {
+      "description": "Set true once to clear stored WhatsApp auth",
+      "value": "false"
+    }
+  },
+  "formation": {
+    "web": {
+      "quantity": 1,
+      "size": "basic"
+    }
+  }
+}
