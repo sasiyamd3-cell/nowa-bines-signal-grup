@@ -32,6 +32,8 @@ const CHANNEL_INVITE_LINK = (
 const CHANNEL_JID_ENV = (process.env.CHANNEL_JID || '').trim();
 
 const SCAN_INTERVAL = Number(process.env.SCAN_INTERVAL) || 600000;
+const SIGNAL_COOLDOWN_MS =
+  Number(process.env.SIGNAL_COOLDOWN_MS) || 2 * 60 * 60 * 1000;
 const MIN_SCORE = 75;
 const MARKETS = ENABLE_FUTURES ? ['SPOT', 'FUTURES'] : ['SPOT'];
 
@@ -51,10 +53,6 @@ const TIMEFRAMES = [
   '4h',
   '1d'
 ];
-
-// =====================================
-// PROCESS GUARDS (SIGNAL / RETRY CRASHES)
-// =====================================
 
 process.on('uncaughtException', err => {
   const msg = err?.message || '';
@@ -87,10 +85,6 @@ if (missingEnv.length) {
   throw new Error(`Missing ENV: ${missingEnv.join(', ')}`);
 }
 
-// =====================================
-// LIGHTWEIGHT HEALTH SERVER
-// =====================================
-
 let waConnected = false;
 
 if (PORT > 0) {
@@ -115,10 +109,6 @@ if (PORT > 0) {
   });
 }
 
-// =====================================
-// DATABASE
-// =====================================
-
 const mongo = new MongoClient(MONGODB_URI);
 await mongo.connect();
 
@@ -128,10 +118,8 @@ const authCollection = db.collection('whatsapp_auth');
 const settingsCollection = db.collection('settings');
 const signalsCollection = db.collection('signals');
 
-await signalsCollection.createIndex(
-  { key: 1 },
-  { unique: true }
-);
+await signalsCollection.createIndex({ key: 1 }, { unique: true });
+await signalsCollection.createIndex({ market: 1, symbol: 1, timeframe: 1, createdAt: -1 });
 
 if (FORCE_RESET_AUTH) {
   await authCollection.deleteMany({});
@@ -140,35 +128,20 @@ if (FORCE_RESET_AUTH) {
 
 console.log('NOVA SIGNALS DATABASE CONNECTED');
 
-// =====================================
-// MONGODB WHATSAPP AUTH STORAGE
-// =====================================
-
-const serialize = value =>
-  JSON.stringify(value, BufferJSON.replacer);
-
-const deserialize = value =>
-  JSON.parse(value, BufferJSON.reviver);
+const serialize = value => JSON.stringify(value, BufferJSON.replacer);
+const deserialize = value => JSON.parse(value, BufferJSON.reviver);
 
 async function useMongoAuthState() {
-  const credsDoc = await authCollection.findOne({
-    _id: 'creds'
-  });
-
-  const creds = credsDoc
-    ? deserialize(credsDoc.data)
-    : initAuthCreds();
+  const credsDoc = await authCollection.findOne({ _id: 'creds' });
+  const creds = credsDoc ? deserialize(credsDoc.data) : initAuthCreds();
 
   const keys = {
     async get(type, ids) {
       const result = {};
-
       if (!ids.length) return result;
 
       const docs = await authCollection.find({
-        _id: {
-          $in: ids.map(id => `${type}-${id}`)
-        }
+        _id: { $in: ids.map(id => `${type}-${id}`) }
       }).toArray();
 
       for (const doc of docs) {
@@ -178,10 +151,7 @@ async function useMongoAuthState() {
 
       if (type === 'app-state-sync-key') {
         for (const id of Object.keys(result)) {
-          result[id] =
-            proto.Message.AppStateSyncKeyData.fromObject(
-              result[id]
-            );
+          result[id] = proto.Message.AppStateSyncKeyData.fromObject(result[id]);
         }
       }
 
@@ -194,23 +164,16 @@ async function useMongoAuthState() {
       for (const [type, entries] of Object.entries(data)) {
         for (const [id, value] of Object.entries(entries)) {
           const key = `${type}-${id}`;
-
           if (value) {
             operations.push({
               updateOne: {
                 filter: { _id: key },
-                update: {
-                  $set: { data: serialize(value) }
-                },
+                update: { $set: { data: serialize(value) } },
                 upsert: true
               }
             });
           } else {
-            operations.push({
-              deleteOne: {
-                filter: { _id: key }
-              }
-            });
+            operations.push({ deleteOne: { filter: { _id: key } } });
           }
         }
       }
@@ -233,20 +196,13 @@ async function useMongoAuthState() {
   };
 }
 
-// =====================================
-// CHANNEL SETTINGS
-// =====================================
-
 function extractChannelInviteCode(input) {
   const match = input?.match(/whatsapp\.com\/channel\/([A-Za-z0-9_-]+)/);
   return match ? match[1] : null;
 }
 
 async function getChannel() {
-  const doc = await settingsCollection.findOne({
-    _id: 'main'
-  });
-
+  const doc = await settingsCollection.findOne({ _id: 'main' });
   return doc?.channelJid || null;
 }
 
@@ -293,11 +249,7 @@ async function ensureChannelConfigured(client) {
   try {
     const metadata = await client.newsletterMetadata('invite', inviteCode);
     const jid = metadata?.id || metadata?.thread_metadata?.id;
-
-    if (!jid) {
-      console.error('AUTO CHANNEL ERROR: No channel ID in metadata.');
-      return null;
-    }
+    if (!jid) return null;
 
     try {
       await client.newsletterFollow(jid);
@@ -317,31 +269,20 @@ async function ensureChannelConfigured(client) {
   }
 }
 
-// =====================================
-// MARKET DATA
-// =====================================
-
 async function getCandles(market, symbol, timeframe) {
   const base = market === 'SPOT'
     ? 'https://data-api.binance.vision/api/v3/klines'
     : 'https://fapi.binance.com/fapi/v1/klines';
 
   const url = new URL(base);
-
   url.searchParams.set('symbol', symbol);
   url.searchParams.set('interval', timeframe);
   url.searchParams.set('limit', '150');
 
-  const response = await fetch(url, {
-    signal: AbortSignal.timeout(12000)
-  });
-
-  if (!response.ok) {
-    throw new Error(`Binance HTTP ${response.status}`);
-  }
+  const response = await fetch(url, { signal: AbortSignal.timeout(12000) });
+  if (!response.ok) throw new Error(`Binance HTTP ${response.status}`);
 
   const data = await response.json();
-
   return data.slice(0, -1).map(k => ({
     time: Number(k[0]),
     open: Number(k[1]),
@@ -352,69 +293,42 @@ async function getCandles(market, symbol, timeframe) {
   }));
 }
 
-// =====================================
-// INDICATORS
-// =====================================
-
 function calculateEMA(values, period) {
   const multiplier = 2 / (period + 1);
-
   let result = values[0];
-
   for (const value of values.slice(1)) {
-    result =
-      value * multiplier +
-      result * (1 - multiplier);
+    result = value * multiplier + result * (1 - multiplier);
   }
-
   return result;
 }
 
 function calculateRSI(values, period = 14) {
   let gains = 0;
   let losses = 0;
-
-  for (
-    let i = values.length - period;
-    i < values.length;
-    i++
-  ) {
+  for (let i = values.length - period; i < values.length; i++) {
     const difference = values[i] - values[i - 1];
-
     if (difference > 0) gains += difference;
     else losses -= difference;
   }
-
   if (losses === 0) return 100;
-
   const rs = gains / Math.max(losses, 0.00000001);
-
   return 100 - 100 / (1 + rs);
 }
 
 function calculateATR(candles, period = 14) {
   const ranges = [];
-
   for (let i = 1; i < candles.length; i++) {
     const current = candles[i];
     const previous = candles[i - 1];
-
     ranges.push(Math.max(
       current.high - current.low,
       Math.abs(current.high - previous.close),
       Math.abs(current.low - previous.close)
     ));
   }
-
   const recent = ranges.slice(-period);
-
-  return recent.reduce((a, b) => a + b, 0) /
-    recent.length;
+  return recent.reduce((a, b) => a + b, 0) / recent.length;
 }
-
-// =====================================
-// SIGNAL ENGINE
-// =====================================
 
 function analyze(candles) {
   if (candles.length < 60) return null;
@@ -424,35 +338,22 @@ function analyze(candles) {
 
   const ema20 = calculateEMA(closes.slice(-100), 20);
   const ema50 = calculateEMA(closes.slice(-100), 50);
-
   const rsi = calculateRSI(closes);
   const atr = calculateATR(candles);
 
   let side = 'WAIT';
   let score = 0;
 
-  if (
-    ema20 > ema50 &&
-    current.close > ema20 &&
-    rsi >= 52 &&
-    rsi <= 72
-  ) {
+  if (ema20 > ema50 && current.close > ema20 && rsi >= 52 && rsi <= 72) {
     side = 'BUY';
     score = 75;
-
     if (rsi >= 55 && rsi <= 67) score += 5;
     if (current.close > ema50) score += 5;
   }
 
-  if (
-    ema20 < ema50 &&
-    current.close < ema20 &&
-    rsi <= 48 &&
-    rsi >= 28
-  ) {
+  if (ema20 < ema50 && current.close < ema20 && rsi <= 48 && rsi >= 28) {
     side = 'SELL';
     score = 75;
-
     if (rsi >= 33 && rsi <= 45) score += 5;
     if (current.close < ema50) score += 5;
   }
@@ -467,10 +368,6 @@ function analyze(candles) {
   };
 }
 
-// =====================================
-// MESSAGE FORMAT
-// =====================================
-
 function formatPrice(value) {
   const num = Number(value);
   if (!Number.isFinite(num)) return String(value);
@@ -481,7 +378,6 @@ function formatPrice(value) {
 
 function createSignalMessage(data) {
   const { market, symbol, timeframe, signal } = data;
-
   const isBuy = signal.side === 'BUY';
   const direction = isBuy ? 1 : -1;
   const sideBadge = isBuy ? '🟢 *BUY (LONG)*' : '🔴 *SELL (SHORT)*';
@@ -494,6 +390,7 @@ function createSignalMessage(data) {
   const tp2 = entry + direction * risk * 2;
   const tp3 = entry + direction * risk * 3;
 
+  const cooldownHours = (SIGNAL_COOLDOWN_MS / (1000 * 60 * 60)).toFixed(1);
   const nowSriLanka = new Date().toLocaleString('en-GB', {
     timeZone: 'Asia/Colombo',
     hour12: true,
@@ -506,4 +403,308 @@ function createSignalMessage(data) {
   return [
     '⚡ *NOVA SIGNALS*  `PRO`',
     '══════════════════════',
-    `🪙 *Pair:* ${symbol}  \vert{}  *${market}*
+    '🪙 *Pair:* ' + symbol + '  |  *' + market + '*',
+    '⏱ *Timeframe:* ' + timeframe + '  |  🕒 ' + nowSriLanka + ' LK',
+    '📌 *Action:* ' + sideBadge,
+    '',
+    '📍 *Trade Setup*',
+    '• *Entry:* ' + formatPrice(entry),
+    '• *Stop Loss:* ' + formatPrice(sl),
+    '• *TP 1:* ' + formatPrice(tp1),
+    '• *TP 2:* ' + formatPrice(tp2),
+    '• *TP 3:* ' + formatPrice(tp3),
+    '',
+    '📊 *Technical Snapshot*',
+    '• *Score:* ' + signal.score + '/100  |  *RSI:* ' + signal.rsi.toFixed(2),
+    '• *Risk/Reward:* 1 : 1.5',
+    '• *Next Window:* ~' + cooldownHours + 'h after SL/TP or cooldown',
+    '',
+    '⚠️ _Automated TA alert — manage risk properly._',
+    '══════════════════════',
+    '✦ *Dev Sasiya* • _NOVA SIGNALS_'
+  ].join('\n');
+}
+
+let sock;
+
+async function publishSignal(market, symbol, timeframe, signal) {
+  const channel = await ensureChannelConfigured(sock);
+
+  if (!channel) {
+    if (!channelWarningLogged) {
+      channelWarningLogged = true;
+      console.log('Channel not configured. Send .channel <invite_link> to owner chat.');
+    }
+    return;
+  }
+
+  channelWarningLogged = false;
+
+  const recentSignal = await signalsCollection.findOne({
+    market,
+    symbol,
+    timeframe,
+    createdAt: { $gte: new Date(Date.now() - SIGNAL_COOLDOWN_MS) }
+  });
+
+  if (recentSignal) return;
+
+  const key = [market, symbol, timeframe, signal.side, signal.candleTime].join(':');
+
+  try {
+    await signalsCollection.insertOne({
+      key,
+      market,
+      symbol,
+      timeframe,
+      side: signal.side,
+      entry: signal.price,
+      score: signal.score,
+      createdAt: new Date()
+    });
+  } catch (error) {
+    if (error.code === 11000) return;
+    throw error;
+  }
+
+  try {
+    await sock.sendMessage(channel, {
+      text: createSignalMessage({ market, symbol, timeframe, signal })
+    });
+
+    console.log('SIGNAL PUBLISHED:', key);
+  } catch (error) {
+    await signalsCollection.deleteOne({ key });
+    throw error;
+  }
+}
+
+let scanning = false;
+let scannerTimer = null;
+
+async function scanMarkets() {
+  if (scanning || !sock?.user) return;
+  scanning = true;
+
+  try {
+    for (const market of MARKETS) {
+      for (const symbol of SYMBOLS) {
+        for (const timeframe of TIMEFRAMES) {
+          try {
+            const candles = await getCandles(market, symbol, timeframe);
+            const signal = analyze(candles);
+
+            if (signal && signal.side !== 'WAIT' && signal.score >= MIN_SCORE) {
+              await publishSignal(market, symbol, timeframe, signal);
+            }
+          } catch (error) {
+            console.error(`SCAN ERROR ${market} ${symbol} ${timeframe}:`, error.message);
+          }
+        }
+      }
+    }
+  } finally {
+    scanning = false;
+  }
+}
+
+function startScanner() {
+  if (scannerTimer) return;
+  console.log(`NOVA SCANNER STARTED: ${SCAN_INTERVAL / 1000}s (${MARKETS.join(' + ')})`);
+  scanMarkets();
+  scannerTimer = setInterval(scanMarkets, SCAN_INTERVAL);
+}
+
+async function handleMessage(message) {
+  if (!message.message) return;
+
+  const jid = message.key.remoteJid;
+  if (!jid?.endsWith('@s.whatsapp.net')) return;
+
+  const actorJid = message.key.fromMe ? sock?.user?.id : (message.key.participant || jid);
+  const sender = (actorJid || '').split('@')[0].split(':')[0];
+  if (sender !== OWNER_NUMBER) return;
+
+  const body = (
+    message.message.conversation ||
+    message.message.extendedTextMessage?.text ||
+    ''
+  ).trim();
+
+  if (body.startsWith('.channel ')) {
+    const invite = body.split(/\s+/)[1];
+    const code = extractChannelInviteCode(invite);
+
+    if (!code) {
+      await sock.sendMessage(jid, { text: 'Invalid channel invite link.' });
+      return;
+    }
+
+    try {
+      const metadata = await sock.newsletterMetadata('invite', code);
+      const channelJid = metadata?.id || metadata?.thread_metadata?.id;
+      if (!channelJid) throw new Error('Channel not found.');
+
+      try {
+        await sock.newsletterFollow(channelJid);
+      } catch (followErr) {
+        console.error('NEWSLETTER FOLLOW WARNING:', followErr.message);
+      }
+
+      await saveChannel(channelJid, metadata?.name || 'NOVA SIGNALS');
+      channelWarningLogged = false;
+
+      await sock.sendMessage(jid, {
+        text:
+          '✅ *NOVA SIGNALS CHANNEL ADDED!*\n\n' +
+          '• *Channel:* ' + (metadata?.name || 'WhatsApp Channel') + '\n' +
+          '• *ID:* `' + channelJid + '`\n\n' +
+          '✦ *Dev Sasiya*'
+      });
+
+      console.log('CHANNEL ADDED:', channelJid);
+    } catch (error) {
+      await sock.sendMessage(jid, { text: `Channel error: ${error.message}` });
+    }
+  }
+
+  if (body === '.status') {
+    const channel = await getChannel();
+    await sock.sendMessage(jid, {
+      text: [
+        '⚡ *NOVA SIGNALS*',
+        '• *Status:* ONLINE',
+        '• *Scanner:* ' + (SCAN_INTERVAL / 1000) + 's',
+        '• *Cooldown:* ' + (SIGNAL_COOLDOWN_MS / 3600000).toFixed(1) + 'h',
+        '• *Markets:* ' + MARKETS.join(' + '),
+        '• *Timeframes:* ' + TIMEFRAMES.join(', '),
+        '• *Channel:* ' + (channel || 'NOT ADDED'),
+        '✦ *Dev Sasiya*'
+      ].join('\n')
+    });
+  }
+
+  if (body === '.help') {
+    await sock.sendMessage(jid, {
+      text: [
+        '⚡ *NOVA SIGNALS COMMANDS*',
+        '',
+        '• `.channel CHANNEL_INVITE_LINK`',
+        '• `.status`',
+        '• `.help`',
+        '',
+        '✦ *Dev Sasiya*'
+      ].join('\n')
+    });
+  }
+}
+
+let reconnecting = false;
+let authResetDone = false;
+let lastQr = '';
+const retryCounterCache = new Map();
+
+async function connectWhatsApp() {
+  const { state, saveCreds } = await useMongoAuthState();
+  const { version } = await fetchLatestBaileysVersion();
+
+  const currentSock = makeWASocket({
+    version,
+    auth: state,
+    logger,
+    browser: ['NOVA SIGNALS', 'Chrome', '1.0.0'],
+    syncFullHistory: false,
+    markOnlineOnConnect: false,
+    retryRequestDelayMs: 250,
+    maxMsgRetryCount: 3,
+    msgRetryCounterCache: {
+      get: key => retryCounterCache.get(key),
+      set: (key, val) => {
+        if (retryCounterCache.size > 500) {
+          const oldestKey = retryCounterCache.keys().next().value;
+          retryCounterCache.delete(oldestKey);
+        }
+        retryCounterCache.set(key, val);
+      },
+      del: key => retryCounterCache.delete(key),
+      flushAll: () => retryCounterCache.clear()
+    },
+    getMessage: async () => undefined
+  });
+
+  sock = currentSock;
+  currentSock.ev.on('creds.update', saveCreds);
+
+  currentSock.ev.on('messages.upsert', async ({ messages }) => {
+    for (const message of messages) {
+      try {
+        await handleMessage(message);
+      } catch (error) {
+        console.error('MESSAGE ERROR:', error.message);
+      }
+    }
+  });
+
+  currentSock.ev.on('connection.update', async update => {
+    const { connection, lastDisconnect, qr } = update;
+
+    if (qr && qr !== lastQr) {
+      lastQr = qr;
+      console.log('\n================================');
+      console.log('NOVA SIGNALS QR (SCAN IN WHATSAPP)');
+      console.log('================================');
+      qrcode.generate(qr, { small: true });
+      console.log('QR_RAW:', qr);
+      console.log('================================\n');
+    }
+
+    if (connection === 'open') {
+      waConnected = true;
+      lastQr = '';
+      authResetDone = false;
+      console.log('================================');
+      console.log('NOVA SIGNALS CONNECTED');
+      console.log('WHATSAPP: ONLINE');
+      console.log('================================');
+
+      await ensureChannelConfigured(currentSock);
+      reconnecting = false;
+      startScanner();
+    }
+
+    if (connection === 'close') {
+      waConnected = false;
+      const code = lastDisconnect?.error?.output?.statusCode;
+
+      if (code === DisconnectReason.loggedOut) {
+        if (!authResetDone) {
+          authResetDone = true;
+          console.log('WHATSAPP LOGGED OUT. CLEARING AUTH FOR NEW QR...');
+          await authCollection.deleteMany({});
+          setTimeout(() => {
+            connectWhatsApp().catch(error => {
+              console.error('QR RECONNECT ERROR:', error.message);
+            });
+          }, 2000);
+          return;
+        }
+        console.log('WHATSAPP LOGGED OUT AGAIN. STOPPING AUTO-RESET.');
+        return;
+      }
+
+      if (!reconnecting) {
+        reconnecting = true;
+        console.log('WHATSAPP DISCONNECTED. RECONNECTING...');
+        setTimeout(() => {
+          reconnecting = false;
+          connectWhatsApp().catch(error => {
+            console.error('RECONNECT ERROR:', error.message);
+          });
+        }, 5000);
+      }
+    }
+  });
+}
+
+console.log('Starting NOVA SIGNALS...');
+await connectWhatsApp();
