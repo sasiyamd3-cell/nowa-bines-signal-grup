@@ -22,6 +22,7 @@ const OWNER_NUMBER = (process.env.OWNER_NUMBER || '').replace(/\D/g, '');
 const FORCE_RESET_AUTH = process.env.RESET_AUTH === 'true';
 const ENABLE_FUTURES = process.env.ENABLE_FUTURES === 'true';
 const STARTUP_FIRST_SIGNAL = process.env.STARTUP_FIRST_SIGNAL !== 'false';
+const AUTO_SIGNAL_EVERY_10M = process.env.AUTO_SIGNAL_EVERY_10M !== 'false';
 const PORT = Number(process.env.PORT) || 0;
 
 const DEFAULT_CHANNEL_INVITE =
@@ -393,8 +394,8 @@ function formatRemaining(ms) {
   return `${mins}m ${String(secs).padStart(2, '0')}s`;
 }
 
-function createSignalMessage(data, remainingMs = SIGNAL_COOLDOWN_MS) {
-  const { market, symbol, timeframe, signal, publishedAt, isBootFallback } = data;
+function createSignalMessage(data) {
+  const { market, symbol, timeframe, signal, publishedAt, tag } = data;
   const isBuy = signal.side === 'BUY';
   const direction = isBuy ? 1 : -1;
   const sideBadge = isBuy ? '🟢 *BUY (LONG)*' : '🔴 *SELL (SHORT)*';
@@ -416,12 +417,8 @@ function createSignalMessage(data, remainingMs = SIGNAL_COOLDOWN_MS) {
     minute: '2-digit'
   });
 
-  const statusLine = remainingMs > 0
-    ? `⏳ *Next Signal In:* \`${formatRemaining(remainingMs)}\` (1 per 10m)`
-    : '✅ *Window Open:* Ready for next signal';
-
   return [
-    '⚡ *NOVA SIGNALS*  `PRO`' + (isBootFallback ? '  `BOOT`' : ''),
+    '⚡ *NOVA SIGNALS*  `PRO`' + (tag ? '  `' + tag + '`' : ''),
     '══════════════════════',
     '🪙 *Pair:* ' + symbol + '  |  *' + market + '*',
     '⏱ *Timeframe:* ' + timeframe + '  |  🕒 ' + sentTime + ' LK',
@@ -437,7 +434,6 @@ function createSignalMessage(data, remainingMs = SIGNAL_COOLDOWN_MS) {
     '📊 *Technical Snapshot*',
     '• *Score:* ' + signal.score + '/100  |  *RSI:* ' + signal.rsi.toFixed(2),
     '• *Risk/Reward:* 1 : 1.5',
-    '• ' + statusLine,
     '',
     '⚠️ _Automated TA alert — manage risk properly._',
     '══════════════════════',
@@ -445,51 +441,78 @@ function createSignalMessage(data, remainingMs = SIGNAL_COOLDOWN_MS) {
   ].join('\n');
 }
 
+function createCountdownMessage(remainingMs, lastPairLabel) {
+  const ready = remainingMs <= 0;
+  return [
+    ready ? '✅ *NOVA SIGNALS — SLOT OPEN*' : '⏳ *NOVA SIGNALS — NEXT SIGNAL TIMER*',
+    '• *Last Pair:* ' + (lastPairLabel || 'N/A'),
+    '• *Countdown:* `' + formatRemaining(remainingMs) + '`',
+    '• *Interval:* 1 signal per ' + (SIGNAL_COOLDOWN_MS / 60000).toFixed(0) + 'm',
+    '✦ *Dev Sasiya*'
+  ].join('\n');
+}
+
 let sock;
 let lastSignalSentAt = 0;
+let lastPairLabel = '';
 let bootSignalSent = false;
-let activeCountdownTimer = null;
-let editUnsupported = false;
+let countdownMsgKey = null;
+let countdownTimer = null;
+let countdownEditFailedCount = 0;
 
 function stopCountdownTimer() {
-  if (activeCountdownTimer) {
-    clearInterval(activeCountdownTimer);
-    activeCountdownTimer = null;
+  if (countdownTimer) {
+    clearInterval(countdownTimer);
+    countdownTimer = null;
   }
 }
 
-function startLiveCountdown(channelJid, sentMsgKey, payload) {
-  stopCountdownTimer();
-  if (!sentMsgKey || editUnsupported) return;
+async function sendOrEditCountdown(channelJid, unlockAt, forceNew = false) {
+  if (!waConnected || !sock?.user || !channelJid) return;
+  const remaining = unlockAt - Date.now();
+  const text = createCountdownMessage(remaining, lastPairLabel);
 
-  const unlockAt = payload.publishedAt + SIGNAL_COOLDOWN_MS;
-
-  activeCountdownTimer = setInterval(async () => {
+  if (countdownMsgKey && !forceNew && countdownEditFailedCount < 2) {
     try {
-      if (!waConnected || !sock?.user) return;
-      const remaining = unlockAt - Date.now();
-      const updatedText = createSignalMessage(payload, remaining);
-
       await sock.sendMessage(channelJid, {
-        text: updatedText,
-        edit: sentMsgKey
+        text,
+        edit: countdownMsgKey
       });
+      return;
+    } catch {
+      countdownEditFailedCount += 1;
+    }
+  }
 
-      if (remaining <= 0) {
-        stopCountdownTimer();
-      }
-    } catch (error) {
-      const msg = error?.message || String(error || '');
-      if (msg.toLowerCase().includes('edit') || error?.data === 400) {
-        editUnsupported = true;
-        stopCountdownTimer();
-      }
+  // Fallback: send a separate countdown message if channel edit is unsupported
+  try {
+    const sent = await sock.sendMessage(channelJid, { text });
+    countdownMsgKey = sent?.key || null;
+    countdownEditFailedCount = 0;
+  } catch (error) {
+    console.error('COUNTDOWN MSG ERROR:', error.message);
+  }
+}
+
+function startSeparateCountdown(channelJid, publishedAt) {
+  stopCountdownTimer();
+  countdownMsgKey = null;
+  countdownEditFailedCount = 0;
+
+  const unlockAt = publishedAt + SIGNAL_COOLDOWN_MS;
+  sendOrEditCountdown(channelJid, unlockAt, true);
+
+  countdownTimer = setInterval(async () => {
+    const remaining = unlockAt - Date.now();
+    await sendOrEditCountdown(channelJid, unlockAt, false);
+    if (remaining <= 0) {
+      stopCountdownTimer();
     }
   }, COUNTDOWN_EDIT_INTERVAL_MS);
 }
 
 async function publishSignal(market, symbol, timeframe, signal, options = {}) {
-  const { bypassDedup = false, isBootFallback = false } = options;
+  const { bypassDedup = false, tag = '' } = options;
   const channel = await ensureChannelConfigured(sock);
 
   if (!channel) {
@@ -508,7 +531,7 @@ async function publishSignal(market, symbol, timeframe, signal, options = {}) {
   }
 
   const key = bypassDedup
-    ? [market, symbol, timeframe, signal.side, 'BOOT', now].join(':')
+    ? [market, symbol, timeframe, signal.side, tag || 'AUTO', now].join(':')
     : [market, symbol, timeframe, signal.side, signal.candleTime].join(':');
 
   if (!bypassDedup) {
@@ -535,21 +558,22 @@ async function publishSignal(market, symbol, timeframe, signal, options = {}) {
     timeframe,
     signal,
     publishedAt: now,
-    isBootFallback
+    tag
   };
 
   try {
-    const sent = await sock.sendMessage(channel, {
-      text: createSignalMessage(payload, SIGNAL_COOLDOWN_MS)
+    // 1. Separate clean signal card (never edited)
+    await sock.sendMessage(channel, {
+      text: createSignalMessage(payload)
     });
 
     lastSignalSentAt = now;
+    lastPairLabel = `${market}:${symbol}:${timeframe}:${signal.side}`;
     bootSignalSent = true;
     console.log('SIGNAL PUBLISHED:', key);
 
-    if (sent?.key) {
-      startLiveCountdown(channel, sent.key, payload);
-    }
+    // 2. Separate countdown message (edits every 60s)
+    startSeparateCountdown(channel, now);
     return true;
   } catch (error) {
     if (!bypassDedup) {
@@ -557,6 +581,14 @@ async function publishSignal(market, symbol, timeframe, signal, options = {}) {
     }
     throw error;
   }
+}
+
+async function logStatusSnapshot() {
+  const channel = await getChannel();
+  const remaining = Math.max(0, lastSignalSentAt + SIGNAL_COOLDOWN_MS - Date.now());
+  console.log(
+    `STATUS | WA:${waConnected ? 'ONLINE' : 'OFFLINE'} | Scanner:${SCAN_INTERVAL / 1000}s | Cooldown:${(SIGNAL_COOLDOWN_MS / 60000).toFixed(0)}m | NextSlot:${formatRemaining(remaining)} | Channel:${channel || 'NOT_SET'}`
+  );
 }
 
 let scanning = false;
@@ -568,32 +600,27 @@ async function scanMarkets() {
 
   try {
     const isFirstBootScan = STARTUP_FIRST_SIGNAL && !bootSignalSent;
+    const cooldownReady = Date.now() - lastSignalSentAt >= SIGNAL_COOLDOWN_MS;
+    const allowAutoSignal = isFirstBootScan || (AUTO_SIGNAL_EVERY_10M && cooldownReady);
+
+    let bestCandidate = null;
     let bestFallback = null;
 
     for (const market of MARKETS) {
       for (const symbol of SYMBOLS) {
         for (const timeframe of TIMEFRAMES) {
-          if (!isFirstBootScan && Date.now() - lastSignalSentAt < SIGNAL_COOLDOWN_MS) {
-            return;
-          }
-
           try {
             const candles = await getCandles(market, symbol, timeframe);
             const signal = analyze(candles);
             if (!signal) continue;
 
             if (signal.score >= MIN_SCORE) {
-              const sent = await publishSignal(market, symbol, timeframe, signal, {
-                bypassDedup: isFirstBootScan,
-                isBootFallback: false
-              });
-              if (sent) return;
+              if (!bestCandidate || signal.score > bestCandidate.signal.score) {
+                bestCandidate = { market, symbol, timeframe, signal };
+              }
             }
 
-            if (
-              isFirstBootScan &&
-              (!bestFallback || signal.score > bestFallback.signal.score)
-            ) {
+            if (!bestFallback || signal.score > bestFallback.signal.score) {
               bestFallback = { market, symbol, timeframe, signal };
             }
           } catch (error) {
@@ -603,15 +630,33 @@ async function scanMarkets() {
       }
     }
 
-    if (isFirstBootScan && bestFallback) {
-      await publishSignal(
-        bestFallback.market,
-        bestFallback.symbol,
-        bestFallback.timeframe,
-        bestFallback.signal,
-        { bypassDedup: true, isBootFallback: true }
-      );
+    if (cooldownReady || isFirstBootScan) {
+      if (bestCandidate) {
+        await publishSignal(
+          bestCandidate.market,
+          bestCandidate.symbol,
+          bestCandidate.timeframe,
+          bestCandidate.signal,
+          {
+            bypassDedup: isFirstBootScan || AUTO_SIGNAL_EVERY_10M,
+            tag: isFirstBootScan ? 'BOOT' : ''
+          }
+        );
+      } else if (allowAutoSignal && bestFallback) {
+        await publishSignal(
+          bestFallback.market,
+          bestFallback.symbol,
+          bestFallback.timeframe,
+          bestFallback.signal,
+          {
+            bypassDedup: true,
+            tag: isFirstBootScan ? 'BOOT' : '10M'
+          }
+        );
+      }
     }
+
+    await logStatusSnapshot();
   } finally {
     scanning = false;
   }
@@ -675,38 +720,6 @@ async function handleMessage(message) {
     } catch (error) {
       await sock.sendMessage(jid, { text: `Channel error: ${error.message}` });
     }
-  }
-
-  if (body === '.status') {
-    const channel = await getChannel();
-    const remaining = Math.max(0, lastSignalSentAt + SIGNAL_COOLDOWN_MS - Date.now());
-    await sock.sendMessage(jid, {
-      text: [
-        '⚡ *NOVA SIGNALS*',
-        '• *Status:* ONLINE',
-        '• *Scanner:* ' + (SCAN_INTERVAL / 1000) + 's',
-        '• *Cooldown:* ' + (SIGNAL_COOLDOWN_MS / 60000).toFixed(0) + 'm (1 per channel)',
-        '• *Next Slot:* ' + formatRemaining(remaining),
-        '• *Markets:* ' + MARKETS.join(' + '),
-        '• *Timeframes:* ' + TIMEFRAMES.join(', '),
-        '• *Channel:* ' + (channel || 'NOT ADDED'),
-        '✦ *Dev Sasiya*'
-      ].join('\n')
-    });
-  }
-
-  if (body === '.help') {
-    await sock.sendMessage(jid, {
-      text: [
-        '⚡ *NOVA SIGNALS COMMANDS*',
-        '',
-        '• `.channel CHANNEL_INVITE_LINK`',
-        '• `.status`',
-        '• `.help`',
-        '',
-        '✦ *Dev Sasiya*'
-      ].join('\n')
-    });
   }
 }
 
