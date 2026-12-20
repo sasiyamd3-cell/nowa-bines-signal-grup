@@ -23,6 +23,14 @@ const FORCE_RESET_AUTH = process.env.RESET_AUTH === 'true';
 const ENABLE_FUTURES = process.env.ENABLE_FUTURES === 'true';
 const PORT = Number(process.env.PORT) || 0;
 
+const DEFAULT_CHANNEL_INVITE =
+  'https://whatsapp.com/channel/0029VbE5wnE59PwTtjd1dm1l';
+const CHANNEL_INVITE_LINK = (
+  process.env.CHANNEL_INVITE_LINK ||
+  DEFAULT_CHANNEL_INVITE
+).trim();
+const CHANNEL_JID_ENV = (process.env.CHANNEL_JID || '').trim();
+
 const SCAN_INTERVAL = Number(process.env.SCAN_INTERVAL) || 60000;
 const MIN_SCORE = 75;
 const MARKETS = ENABLE_FUTURES ? ['SPOT', 'FUTURES'] : ['SPOT'];
@@ -52,6 +60,7 @@ process.on('uncaughtException', err => {
   const msg = err?.message || '';
   if (
     msg.includes('bad-request') ||
+    err?.data === 400 ||
     err?.name === 'MessageCounterError' ||
     msg.includes('Key used already')
   ) {
@@ -63,6 +72,10 @@ process.on('uncaughtException', err => {
 
 process.on('unhandledRejection', err => {
   const msg = err?.message || String(err || '');
+  if (msg.includes('bad-request') || err?.data === 400) {
+    console.error('IGNORED UNHANDLED REJECTION:', msg);
+    return;
+  }
   console.error('UNHANDLED REJECTION:', msg);
 });
 
@@ -224,6 +237,11 @@ async function useMongoAuthState() {
 // CHANNEL SETTINGS
 // =====================================
 
+function extractChannelInviteCode(input) {
+  const match = input?.match(/whatsapp\.com\/channel\/([A-Za-z0-9_-]+)/);
+  return match ? match[1] : null;
+}
+
 async function getChannel() {
   const doc = await settingsCollection.findOne({
     _id: 'main'
@@ -244,6 +262,37 @@ async function saveChannel(jid, name) {
     },
     { upsert: true }
   );
+}
+
+let channelWarningLogged = false;
+
+async function ensureChannelConfigured(client) {
+  const existing = await getChannel();
+  if (existing) return existing;
+
+  if (CHANNEL_JID_ENV) {
+    await saveChannel(CHANNEL_JID_ENV, 'NOVA SIGNALS');
+    channelWarningLogged = false;
+    console.log('CHANNEL SET FROM ENV JID:', CHANNEL_JID_ENV);
+    return CHANNEL_JID_ENV;
+  }
+
+  const inviteCode = extractChannelInviteCode(CHANNEL_INVITE_LINK);
+  if (!inviteCode) return null;
+
+  try {
+    const metadata = await client.newsletterMetadata('invite', inviteCode);
+    if (!metadata?.id) return null;
+
+    await client.newsletterFollow(metadata.id);
+    await saveChannel(metadata.id, metadata.name || 'NOVA SIGNALS');
+    channelWarningLogged = false;
+    console.log('CHANNEL AUTO-CONFIGURED:', metadata.id);
+    return metadata.id;
+  } catch (error) {
+    console.error('AUTO CHANNEL ERROR:', error.message);
+    return null;
+  }
 }
 
 // =====================================
@@ -448,10 +497,9 @@ function createSignalMessage(data) {
 // =====================================
 
 let sock;
-let channelWarningLogged = false;
 
 async function publishSignal(market, symbol, timeframe, signal) {
-  const channel = await getChannel();
+  const channel = await ensureChannelConfigured(sock);
 
   if (!channel) {
     if (!channelWarningLogged) {
@@ -590,12 +638,9 @@ async function handleMessage(message) {
 
   if (body.startsWith('.channel ')) {
     const invite = body.split(/\s+/)[1];
+    const code = extractChannelInviteCode(invite);
 
-    const match = invite?.match(
-      /whatsapp\.com\/channel\/([A-Za-z0-9_-]+)/
-    );
-
-    if (!match) {
+    if (!code) {
       await sock.sendMessage(jid, {
         text: 'Invalid channel invite link.'
       });
@@ -605,7 +650,7 @@ async function handleMessage(message) {
     try {
       const metadata = await sock.newsletterMetadata(
         'invite',
-        match[1]
+        code
       );
 
       if (!metadata?.id) {
@@ -739,6 +784,7 @@ async function connectWhatsApp() {
       console.log('WHATSAPP: ONLINE');
       console.log('================================');
 
+      await ensureChannelConfigured(currentSock);
       reconnecting = false;
       startScanner();
     }
