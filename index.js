@@ -21,6 +21,7 @@ const MONGODB_URI = (
 const OWNER_NUMBER = (process.env.OWNER_NUMBER || '').replace(/\D/g, '');
 const FORCE_RESET_AUTH = process.env.RESET_AUTH === 'true';
 const ENABLE_FUTURES = process.env.ENABLE_FUTURES === 'true';
+const STARTUP_FIRST_SIGNAL = process.env.STARTUP_FIRST_SIGNAL !== 'false';
 const PORT = Number(process.env.PORT) || 0;
 
 const DEFAULT_CHANNEL_INVITE =
@@ -360,6 +361,12 @@ function analyze(candles) {
     if (current.close < ema50) score += 5;
   }
 
+  if (side === 'WAIT') {
+    const bullishBias = ema20 >= ema50 ? 1 : -1;
+    side = bullishBias > 0 ? 'BUY' : 'SELL';
+    score = Math.max(50, Math.min(74, Math.round(100 - Math.abs(rsi - 50) * 1.4)));
+  }
+
   return {
     side,
     score,
@@ -387,13 +394,13 @@ function formatRemaining(ms) {
 }
 
 function createSignalMessage(data, remainingMs = SIGNAL_COOLDOWN_MS) {
-  const { market, symbol, timeframe, signal, publishedAt } = data;
+  const { market, symbol, timeframe, signal, publishedAt, isBootFallback } = data;
   const isBuy = signal.side === 'BUY';
   const direction = isBuy ? 1 : -1;
   const sideBadge = isBuy ? '🟢 *BUY (LONG)*' : '🔴 *SELL (SHORT)*';
 
   const entry = signal.price;
-  const risk = signal.atr * 1.5;
+  const risk = Math.max(signal.atr * 1.5, entry * 0.004);
 
   const sl = entry - direction * risk;
   const tp1 = entry + direction * risk;
@@ -414,7 +421,7 @@ function createSignalMessage(data, remainingMs = SIGNAL_COOLDOWN_MS) {
     : '✅ *Window Open:* Ready for next signal';
 
   return [
-    '⚡ *NOVA SIGNALS*  `PRO`',
+    '⚡ *NOVA SIGNALS*  `PRO`' + (isBootFallback ? '  `BOOT`' : ''),
     '══════════════════════',
     '🪙 *Pair:* ' + symbol + '  |  *' + market + '*',
     '⏱ *Timeframe:* ' + timeframe + '  |  🕒 ' + sentTime + ' LK',
@@ -440,6 +447,7 @@ function createSignalMessage(data, remainingMs = SIGNAL_COOLDOWN_MS) {
 
 let sock;
 let lastSignalSentAt = 0;
+let bootSignalSent = false;
 let activeCountdownTimer = null;
 let editUnsupported = false;
 
@@ -480,7 +488,8 @@ function startLiveCountdown(channelJid, sentMsgKey, payload) {
   }, COUNTDOWN_EDIT_INTERVAL_MS);
 }
 
-async function publishSignal(market, symbol, timeframe, signal) {
+async function publishSignal(market, symbol, timeframe, signal, options = {}) {
+  const { bypassDedup = false, isBootFallback = false } = options;
   const channel = await ensureChannelConfigured(sock);
 
   if (!channel) {
@@ -488,32 +497,36 @@ async function publishSignal(market, symbol, timeframe, signal) {
       channelWarningLogged = true;
       console.log('Channel not configured. Send .channel <invite_link> to owner chat.');
     }
-    return;
+    return false;
   }
 
   channelWarningLogged = false;
 
   const now = Date.now();
-  if (now - lastSignalSentAt < SIGNAL_COOLDOWN_MS) {
-    return;
+  if (!bypassDedup && now - lastSignalSentAt < SIGNAL_COOLDOWN_MS) {
+    return false;
   }
 
-  const key = [market, symbol, timeframe, signal.side, signal.candleTime].join(':');
+  const key = bypassDedup
+    ? [market, symbol, timeframe, signal.side, 'BOOT', now].join(':')
+    : [market, symbol, timeframe, signal.side, signal.candleTime].join(':');
 
-  try {
-    await signalsCollection.insertOne({
-      key,
-      market,
-      symbol,
-      timeframe,
-      side: signal.side,
-      entry: signal.price,
-      score: signal.score,
-      createdAt: new Date(now)
-    });
-  } catch (error) {
-    if (error.code === 11000) return;
-    throw error;
+  if (!bypassDedup) {
+    try {
+      await signalsCollection.insertOne({
+        key,
+        market,
+        symbol,
+        timeframe,
+        side: signal.side,
+        entry: signal.price,
+        score: signal.score,
+        createdAt: new Date(now)
+      });
+    } catch (error) {
+      if (error.code === 11000) return false;
+      throw error;
+    }
   }
 
   const payload = {
@@ -521,7 +534,8 @@ async function publishSignal(market, symbol, timeframe, signal) {
     symbol,
     timeframe,
     signal,
-    publishedAt: now
+    publishedAt: now,
+    isBootFallback
   };
 
   try {
@@ -530,13 +544,17 @@ async function publishSignal(market, symbol, timeframe, signal) {
     });
 
     lastSignalSentAt = now;
+    bootSignalSent = true;
     console.log('SIGNAL PUBLISHED:', key);
 
     if (sent?.key) {
       startLiveCountdown(channel, sent.key, payload);
     }
+    return true;
   } catch (error) {
-    await signalsCollection.deleteOne({ key });
+    if (!bypassDedup) {
+      await signalsCollection.deleteOne({ key });
+    }
     throw error;
   }
 }
@@ -549,26 +567,50 @@ async function scanMarkets() {
   scanning = true;
 
   try {
+    const isFirstBootScan = STARTUP_FIRST_SIGNAL && !bootSignalSent;
+    let bestFallback = null;
+
     for (const market of MARKETS) {
       for (const symbol of SYMBOLS) {
         for (const timeframe of TIMEFRAMES) {
-          if (Date.now() - lastSignalSentAt < SIGNAL_COOLDOWN_MS) {
+          if (!isFirstBootScan && Date.now() - lastSignalSentAt < SIGNAL_COOLDOWN_MS) {
             return;
           }
 
           try {
             const candles = await getCandles(market, symbol, timeframe);
             const signal = analyze(candles);
+            if (!signal) continue;
 
-            if (signal && signal.side !== 'WAIT' && signal.score >= MIN_SCORE) {
-              await publishSignal(market, symbol, timeframe, signal);
-              return;
+            if (signal.score >= MIN_SCORE) {
+              const sent = await publishSignal(market, symbol, timeframe, signal, {
+                bypassDedup: isFirstBootScan,
+                isBootFallback: false
+              });
+              if (sent) return;
+            }
+
+            if (
+              isFirstBootScan &&
+              (!bestFallback || signal.score > bestFallback.signal.score)
+            ) {
+              bestFallback = { market, symbol, timeframe, signal };
             }
           } catch (error) {
             console.error(`SCAN ERROR ${market} ${symbol} ${timeframe}:`, error.message);
           }
         }
       }
+    }
+
+    if (isFirstBootScan && bestFallback) {
+      await publishSignal(
+        bestFallback.market,
+        bestFallback.symbol,
+        bestFallback.timeframe,
+        bestFallback.signal,
+        { bypassDedup: true, isBootFallback: true }
+      );
     }
   } finally {
     scanning = false;
