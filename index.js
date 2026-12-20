@@ -1,4 +1,3 @@
-
 import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
@@ -12,7 +11,11 @@ import pino from 'pino';
 
 const logger = pino({ level: 'silent' });
 
-const MONGODB_URI = process.env.MONGODB_URI;
+const MONGODB_URI = (
+  process.env.MONGODB_URI ||
+  process.env.MONGO_URI ||
+  ''
+).trim();
 const PAIR_NUMBER = (process.env.PAIR_NUMBER || '').replace(/\D/g, '');
 const OWNER_NUMBER = (process.env.OWNER_NUMBER || '').replace(/\D/g, '');
 
@@ -37,10 +40,13 @@ const TIMEFRAMES = [
   '1d'
 ];
 
-if (!MONGODB_URI || !PAIR_NUMBER || !OWNER_NUMBER) {
-  throw new Error(
-    'Missing ENV: MONGODB_URI, PAIR_NUMBER, OWNER_NUMBER'
-  );
+const missingEnv = [];
+if (!MONGODB_URI) missingEnv.push('MONGODB_URI (or MONGO_URI)');
+if (!PAIR_NUMBER) missingEnv.push('PAIR_NUMBER');
+if (!OWNER_NUMBER) missingEnv.push('OWNER_NUMBER');
+
+if (missingEnv.length) {
+  throw new Error(`Missing ENV: ${missingEnv.join(', ')}`);
 }
 
 // =====================================
@@ -139,7 +145,7 @@ async function useMongoAuthState() {
       }
 
       if (operations.length) {
-        await authCollection.bulkWrite(operations);
+        await authCollection.bulkWrite(operations, { ordered: false });
       }
     }
   };
@@ -207,7 +213,6 @@ async function getCandles(market, symbol, timeframe) {
 
   const data = await response.json();
 
-  // Do not analyze an unfinished candle.
   return data.slice(0, -1).map(k => ({
     time: Number(k[0]),
     open: Number(k[1]),
@@ -506,17 +511,20 @@ async function handleMessage(message) {
   if (!message.message) return;
 
   const jid = message.key.remoteJid;
-
   if (!jid?.endsWith('@s.whatsapp.net')) return;
 
-  const sender = jid.split('@')[0].split(':')[0];
+  const actorJid = message.key.fromMe
+    ? sock?.user?.id
+    : (message.key.participant || jid);
 
+  const sender = (actorJid || '').split('@')[0].split(':')[0];
   if (sender !== OWNER_NUMBER) return;
 
-  const body =
+  const body = (
     message.message.conversation ||
     message.message.extendedTextMessage?.text ||
-    '';
+    ''
+  ).trim();
 
   if (body.startsWith('.channel ')) {
     const invite = body.split(/\s+/)[1];
@@ -605,7 +613,7 @@ async function connectWhatsApp() {
 
   const { version } = await fetchLatestBaileysVersion();
 
-  sock = makeWASocket({
+  const currentSock = makeWASocket({
     version,
     auth: state,
     logger,
@@ -613,9 +621,11 @@ async function connectWhatsApp() {
     syncFullHistory: false
   });
 
-  sock.ev.on('creds.update', saveCreds);
+  sock = currentSock;
 
-  sock.ev.on('messages.upsert', async ({ messages }) => {
+  currentSock.ev.on('creds.update', saveCreds);
+
+  currentSock.ev.on('messages.upsert', async ({ messages }) => {
     for (const message of messages) {
       try {
         await handleMessage(message);
@@ -625,7 +635,7 @@ async function connectWhatsApp() {
     }
   });
 
-  sock.ev.on('connection.update', async update => {
+  currentSock.ev.on('connection.update', async update => {
     const { connection, lastDisconnect } = update;
 
     if (connection === 'open') {
@@ -663,14 +673,13 @@ async function connectWhatsApp() {
     }
   });
 
-  // Request a pairing code only for a new session.
   if (!state.creds.registered && !pairingRequested) {
     pairingRequested = true;
 
     await new Promise(resolve => setTimeout(resolve, 3000));
 
     try {
-      const code = await sock.requestPairingCode(PAIR_NUMBER);
+      const code = await currentSock.requestPairingCode(PAIR_NUMBER);
 
       console.log('');
       console.log('================================');
