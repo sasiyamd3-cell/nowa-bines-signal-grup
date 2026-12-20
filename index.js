@@ -8,6 +8,7 @@ import makeWASocket, {
 
 import { MongoClient } from 'mongodb';
 import pino from 'pino';
+import qrcode from 'qrcode-terminal';
 
 const logger = pino({ level: 'silent' });
 
@@ -16,7 +17,6 @@ const MONGODB_URI = (
   process.env.MONGO_URI ||
   ''
 ).trim();
-const PAIR_NUMBER = (process.env.PAIR_NUMBER || '').replace(/\D/g, '');
 const OWNER_NUMBER = (process.env.OWNER_NUMBER || '').replace(/\D/g, '');
 
 const SCAN_INTERVAL = 20000;
@@ -42,7 +42,6 @@ const TIMEFRAMES = [
 
 const missingEnv = [];
 if (!MONGODB_URI) missingEnv.push('MONGODB_URI (or MONGO_URI)');
-if (!PAIR_NUMBER) missingEnv.push('PAIR_NUMBER');
 if (!OWNER_NUMBER) missingEnv.push('OWNER_NUMBER');
 
 if (missingEnv.length) {
@@ -606,7 +605,7 @@ async function handleMessage(message) {
 // =====================================
 
 let reconnecting = false;
-let pairingRequested = false;
+let lastQr = '';
 
 async function connectWhatsApp() {
   const { state, saveCreds } = await useMongoAuthState();
@@ -636,9 +635,20 @@ async function connectWhatsApp() {
   });
 
   currentSock.ev.on('connection.update', async update => {
-    const { connection, lastDisconnect } = update;
+    const { connection, lastDisconnect, qr } = update;
+
+    if (qr && qr !== lastQr) {
+      lastQr = qr;
+      console.log('\n================================');
+      console.log('NOVA SIGNALS QR (SCAN IN WHATSAPP)');
+      console.log('================================');
+      qrcode.generate(qr, { small: true });
+      console.log('QR_RAW:', qr);
+      console.log('================================\n');
+    }
 
     if (connection === 'open') {
+      lastQr = '';
       console.log('================================');
       console.log('NOVA SIGNALS CONNECTED');
       console.log('WHATSAPP: ONLINE');
@@ -654,7 +664,7 @@ async function connectWhatsApp() {
 
       if (code === DisconnectReason.loggedOut) {
         console.log('WHATSAPP LOGGED OUT.');
-        console.log('Clear stored auth before pairing again.');
+        console.log('Clear stored auth before scanning again.');
         return;
       }
 
@@ -672,29 +682,6 @@ async function connectWhatsApp() {
       }
     }
   });
-
-  if (!state.creds.registered && !pairingRequested) {
-    pairingRequested = true;
-
-    await new Promise(resolve => setTimeout(resolve, 3000));
-
-    try {
-      const code = await currentSock.requestPairingCode(PAIR_NUMBER);
-
-      console.log('');
-      console.log('================================');
-      console.log('NOVA SIGNALS PAIRING CODE');
-      console.log(code);
-      console.log('================================');
-      console.log(
-        'WhatsApp > Linked Devices > Link with phone number'
-      );
-      console.log('');
-    } catch (error) {
-      pairingRequested = false;
-      console.error('PAIRING ERROR:', error.message);
-    }
-  }
 }
 
 console.log('Starting NOVA SIGNALS...');
