@@ -18,6 +18,7 @@ const MONGODB_URI = (
   ''
 ).trim();
 const OWNER_NUMBER = (process.env.OWNER_NUMBER || '').replace(/\D/g, '');
+const FORCE_RESET_AUTH = process.env.RESET_AUTH === 'true';
 
 const SCAN_INTERVAL = 20000;
 const MIN_SCORE = 75;
@@ -65,6 +66,11 @@ await signalsCollection.createIndex(
   { key: 1 },
   { unique: true }
 );
+
+if (FORCE_RESET_AUTH) {
+  await authCollection.deleteMany({});
+  console.log('AUTH CLEARED VIA RESET_AUTH=true');
+}
 
 console.log('NOVA SIGNALS DATABASE CONNECTED');
 
@@ -605,6 +611,7 @@ async function handleMessage(message) {
 // =====================================
 
 let reconnecting = false;
+let authResetDone = false;
 let lastQr = '';
 
 async function connectWhatsApp() {
@@ -649,6 +656,7 @@ async function connectWhatsApp() {
 
     if (connection === 'open') {
       lastQr = '';
+      authResetDone = false;
       console.log('================================');
       console.log('NOVA SIGNALS CONNECTED');
       console.log('WHATSAPP: ONLINE');
@@ -663,8 +671,19 @@ async function connectWhatsApp() {
         lastDisconnect?.error?.output?.statusCode;
 
       if (code === DisconnectReason.loggedOut) {
-        console.log('WHATSAPP LOGGED OUT.');
-        console.log('Clear stored auth before scanning again.');
+        if (!authResetDone) {
+          authResetDone = true;
+          console.log('WHATSAPP LOGGED OUT. CLEARING AUTH FOR NEW QR...');
+          await authCollection.deleteMany({});
+          setTimeout(() => {
+            connectWhatsApp().catch(error => {
+              console.error('QR RECONNECT ERROR:', error.message);
+            });
+          }, 2000);
+          return;
+        }
+
+        console.log('WHATSAPP LOGGED OUT AGAIN. STOPPING AUTO-RESET.');
         return;
       }
 
