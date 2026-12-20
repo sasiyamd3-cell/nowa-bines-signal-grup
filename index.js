@@ -265,6 +265,8 @@ async function saveChannel(jid, name) {
 }
 
 let channelWarningLogged = false;
+let channelAutoLock = false;
+let lastChannelAttempt = 0;
 
 async function ensureChannelConfigured(client) {
   const existing = await getChannel();
@@ -280,18 +282,38 @@ async function ensureChannelConfigured(client) {
   const inviteCode = extractChannelInviteCode(CHANNEL_INVITE_LINK);
   if (!inviteCode) return null;
 
+  const now = Date.now();
+  if (channelAutoLock || now - lastChannelAttempt < 300000) {
+    return null;
+  }
+
+  channelAutoLock = true;
+  lastChannelAttempt = now;
+
   try {
     const metadata = await client.newsletterMetadata('invite', inviteCode);
-    if (!metadata?.id) return null;
+    const jid = metadata?.id || metadata?.thread_metadata?.id;
 
-    await client.newsletterFollow(metadata.id);
-    await saveChannel(metadata.id, metadata.name || 'NOVA SIGNALS');
+    if (!jid) {
+      console.error('AUTO CHANNEL ERROR: No channel ID in metadata.');
+      return null;
+    }
+
+    try {
+      await client.newsletterFollow(jid);
+    } catch (followErr) {
+      console.error('NEWSLETTER FOLLOW WARNING:', followErr.message);
+    }
+
+    await saveChannel(jid, metadata?.name || 'NOVA SIGNALS');
     channelWarningLogged = false;
-    console.log('CHANNEL AUTO-CONFIGURED:', metadata.id);
-    return metadata.id;
+    console.log('CHANNEL AUTO-CONFIGURED:', jid);
+    return jid;
   } catch (error) {
     console.error('AUTO CHANNEL ERROR:', error.message);
     return null;
+  } finally {
+    channelAutoLock = false;
   }
 }
 
@@ -653,15 +675,20 @@ async function handleMessage(message) {
         code
       );
 
-      if (!metadata?.id) {
+      const channelJid = metadata?.id || metadata?.thread_metadata?.id;
+      if (!channelJid) {
         throw new Error('Channel not found.');
       }
 
-      await sock.newsletterFollow(metadata.id);
+      try {
+        await sock.newsletterFollow(channelJid);
+      } catch (followErr) {
+        console.error('NEWSLETTER FOLLOW WARNING:', followErr.message);
+      }
 
       await saveChannel(
-        metadata.id,
-        metadata.name || 'NOVA SIGNALS'
+        channelJid,
+        metadata?.name || 'NOVA SIGNALS'
       );
 
       channelWarningLogged = false;
@@ -669,12 +696,12 @@ async function handleMessage(message) {
       await sock.sendMessage(jid, {
         text:
           '✅ NOVA SIGNALS CHANNEL ADDED!\n\n' +
-          `Channel: ${metadata.name || 'WhatsApp Channel'}\n` +
-          `Channel ID: ${metadata.id}\n\n` +
+          `Channel: ${metadata?.name || 'WhatsApp Channel'}\n` +
+          `Channel ID: ${channelJid}\n\n` +
           'Automatic signal publishing is enabled.'
       });
 
-      console.log('CHANNEL ADDED:', metadata.id);
+      console.log('CHANNEL ADDED:', channelJid);
     } catch (error) {
       await sock.sendMessage(jid, {
         text: `Channel error: ${error.message}`
