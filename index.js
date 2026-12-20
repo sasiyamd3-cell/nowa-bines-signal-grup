@@ -33,7 +33,9 @@ const CHANNEL_JID_ENV = (process.env.CHANNEL_JID || '').trim();
 
 const SCAN_INTERVAL = Number(process.env.SCAN_INTERVAL) || 600000;
 const SIGNAL_COOLDOWN_MS =
-  Number(process.env.SIGNAL_COOLDOWN_MS) || 2 * 60 * 60 * 1000;
+  Number(process.env.SIGNAL_COOLDOWN_MS) || 10 * 60 * 1000;
+const COUNTDOWN_EDIT_INTERVAL_MS =
+  Number(process.env.COUNTDOWN_EDIT_INTERVAL_MS) || 60 * 1000;
 const MIN_SCORE = 75;
 const MARKETS = ENABLE_FUTURES ? ['SPOT', 'FUTURES'] : ['SPOT'];
 
@@ -376,8 +378,16 @@ function formatPrice(value) {
   return num.toPrecision(6).replace(/\.?0+$/, '');
 }
 
-function createSignalMessage(data) {
-  const { market, symbol, timeframe, signal } = data;
+function formatRemaining(ms) {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (totalSec === 0) return 'READY NOW';
+  return `${mins}m ${String(secs).padStart(2, '0')}s`;
+}
+
+function createSignalMessage(data, remainingMs = SIGNAL_COOLDOWN_MS) {
+  const { market, symbol, timeframe, signal, publishedAt } = data;
   const isBuy = signal.side === 'BUY';
   const direction = isBuy ? 1 : -1;
   const sideBadge = isBuy ? '🟢 *BUY (LONG)*' : '🔴 *SELL (SHORT)*';
@@ -390,8 +400,7 @@ function createSignalMessage(data) {
   const tp2 = entry + direction * risk * 2;
   const tp3 = entry + direction * risk * 3;
 
-  const cooldownHours = (SIGNAL_COOLDOWN_MS / (1000 * 60 * 60)).toFixed(1);
-  const nowSriLanka = new Date().toLocaleString('en-GB', {
+  const sentTime = new Date(publishedAt || Date.now()).toLocaleString('en-GB', {
     timeZone: 'Asia/Colombo',
     hour12: true,
     month: 'short',
@@ -400,11 +409,15 @@ function createSignalMessage(data) {
     minute: '2-digit'
   });
 
+  const statusLine = remainingMs > 0
+    ? `⏳ *Next Signal In:* \`${formatRemaining(remainingMs)}\` (1 per 10m)`
+    : '✅ *Window Open:* Ready for next signal';
+
   return [
     '⚡ *NOVA SIGNALS*  `PRO`',
     '══════════════════════',
     '🪙 *Pair:* ' + symbol + '  |  *' + market + '*',
-    '⏱ *Timeframe:* ' + timeframe + '  |  🕒 ' + nowSriLanka + ' LK',
+    '⏱ *Timeframe:* ' + timeframe + '  |  🕒 ' + sentTime + ' LK',
     '📌 *Action:* ' + sideBadge,
     '',
     '📍 *Trade Setup*',
@@ -417,7 +430,7 @@ function createSignalMessage(data) {
     '📊 *Technical Snapshot*',
     '• *Score:* ' + signal.score + '/100  |  *RSI:* ' + signal.rsi.toFixed(2),
     '• *Risk/Reward:* 1 : 1.5',
-    '• *Next Window:* ~' + cooldownHours + 'h after SL/TP or cooldown',
+    '• ' + statusLine,
     '',
     '⚠️ _Automated TA alert — manage risk properly._',
     '══════════════════════',
@@ -426,6 +439,46 @@ function createSignalMessage(data) {
 }
 
 let sock;
+let lastSignalSentAt = 0;
+let activeCountdownTimer = null;
+let editUnsupported = false;
+
+function stopCountdownTimer() {
+  if (activeCountdownTimer) {
+    clearInterval(activeCountdownTimer);
+    activeCountdownTimer = null;
+  }
+}
+
+function startLiveCountdown(channelJid, sentMsgKey, payload) {
+  stopCountdownTimer();
+  if (!sentMsgKey || editUnsupported) return;
+
+  const unlockAt = payload.publishedAt + SIGNAL_COOLDOWN_MS;
+
+  activeCountdownTimer = setInterval(async () => {
+    try {
+      if (!waConnected || !sock?.user) return;
+      const remaining = unlockAt - Date.now();
+      const updatedText = createSignalMessage(payload, remaining);
+
+      await sock.sendMessage(channelJid, {
+        text: updatedText,
+        edit: sentMsgKey
+      });
+
+      if (remaining <= 0) {
+        stopCountdownTimer();
+      }
+    } catch (error) {
+      const msg = error?.message || String(error || '');
+      if (msg.toLowerCase().includes('edit') || error?.data === 400) {
+        editUnsupported = true;
+        stopCountdownTimer();
+      }
+    }
+  }, COUNTDOWN_EDIT_INTERVAL_MS);
+}
 
 async function publishSignal(market, symbol, timeframe, signal) {
   const channel = await ensureChannelConfigured(sock);
@@ -440,14 +493,10 @@ async function publishSignal(market, symbol, timeframe, signal) {
 
   channelWarningLogged = false;
 
-  const recentSignal = await signalsCollection.findOne({
-    market,
-    symbol,
-    timeframe,
-    createdAt: { $gte: new Date(Date.now() - SIGNAL_COOLDOWN_MS) }
-  });
-
-  if (recentSignal) return;
+  const now = Date.now();
+  if (now - lastSignalSentAt < SIGNAL_COOLDOWN_MS) {
+    return;
+  }
 
   const key = [market, symbol, timeframe, signal.side, signal.candleTime].join(':');
 
@@ -460,19 +509,32 @@ async function publishSignal(market, symbol, timeframe, signal) {
       side: signal.side,
       entry: signal.price,
       score: signal.score,
-      createdAt: new Date()
+      createdAt: new Date(now)
     });
   } catch (error) {
     if (error.code === 11000) return;
     throw error;
   }
 
+  const payload = {
+    market,
+    symbol,
+    timeframe,
+    signal,
+    publishedAt: now
+  };
+
   try {
-    await sock.sendMessage(channel, {
-      text: createSignalMessage({ market, symbol, timeframe, signal })
+    const sent = await sock.sendMessage(channel, {
+      text: createSignalMessage(payload, SIGNAL_COOLDOWN_MS)
     });
 
+    lastSignalSentAt = now;
     console.log('SIGNAL PUBLISHED:', key);
+
+    if (sent?.key) {
+      startLiveCountdown(channel, sent.key, payload);
+    }
   } catch (error) {
     await signalsCollection.deleteOne({ key });
     throw error;
@@ -490,12 +552,17 @@ async function scanMarkets() {
     for (const market of MARKETS) {
       for (const symbol of SYMBOLS) {
         for (const timeframe of TIMEFRAMES) {
+          if (Date.now() - lastSignalSentAt < SIGNAL_COOLDOWN_MS) {
+            return;
+          }
+
           try {
             const candles = await getCandles(market, symbol, timeframe);
             const signal = analyze(candles);
 
             if (signal && signal.side !== 'WAIT' && signal.score >= MIN_SCORE) {
               await publishSignal(market, symbol, timeframe, signal);
+              return;
             }
           } catch (error) {
             console.error(`SCAN ERROR ${market} ${symbol} ${timeframe}:`, error.message);
@@ -570,12 +637,14 @@ async function handleMessage(message) {
 
   if (body === '.status') {
     const channel = await getChannel();
+    const remaining = Math.max(0, lastSignalSentAt + SIGNAL_COOLDOWN_MS - Date.now());
     await sock.sendMessage(jid, {
       text: [
         '⚡ *NOVA SIGNALS*',
         '• *Status:* ONLINE',
         '• *Scanner:* ' + (SCAN_INTERVAL / 1000) + 's',
-        '• *Cooldown:* ' + (SIGNAL_COOLDOWN_MS / 3600000).toFixed(1) + 'h',
+        '• *Cooldown:* ' + (SIGNAL_COOLDOWN_MS / 60000).toFixed(0) + 'm (1 per channel)',
+        '• *Next Slot:* ' + formatRemaining(remaining),
         '• *Markets:* ' + MARKETS.join(' + '),
         '• *Timeframes:* ' + TIMEFRAMES.join(', '),
         '• *Channel:* ' + (channel || 'NOT ADDED'),
@@ -674,6 +743,7 @@ async function connectWhatsApp() {
 
     if (connection === 'close') {
       waConnected = false;
+      stopCountdownTimer();
       const code = lastDisconnect?.error?.output?.statusCode;
 
       if (code === DisconnectReason.loggedOut) {
