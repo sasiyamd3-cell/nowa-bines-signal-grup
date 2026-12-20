@@ -23,6 +23,7 @@ const FORCE_RESET_AUTH = process.env.RESET_AUTH === 'true';
 const ENABLE_FUTURES = process.env.ENABLE_FUTURES === 'true';
 const STARTUP_FIRST_SIGNAL = process.env.STARTUP_FIRST_SIGNAL !== 'false';
 const AUTO_SIGNAL_EVERY_10M = process.env.AUTO_SIGNAL_EVERY_10M !== 'false';
+const ENABLE_CHART_IMAGE = process.env.ENABLE_CHART_IMAGE !== 'false';
 const PORT = Number(process.env.PORT) || 0;
 
 const DEFAULT_CHANNEL_INVITE =
@@ -386,6 +387,13 @@ function formatPrice(value) {
   return num.toPrecision(6).replace(/\.?0+$/, '');
 }
 
+function formatPct(diff, entry) {
+  if (!entry) return '0.00%';
+  const pct = (diff / entry) * 100;
+  const sign = pct >= 0 ? '+' : '';
+  return `${sign}${pct.toFixed(2)}%`;
+}
+
 function formatRemaining(ms) {
   const totalSec = Math.max(0, Math.ceil(ms / 1000));
   const mins = Math.floor(totalSec / 60);
@@ -398,7 +406,9 @@ function createSignalMessage(data) {
   const { market, symbol, timeframe, signal, publishedAt, tag } = data;
   const isBuy = signal.side === 'BUY';
   const direction = isBuy ? 1 : -1;
-  const sideBadge = isBuy ? '🟢 *BUY (LONG)*' : '🔴 *SELL (SHORT)*';
+
+  const sideText = isBuy ? '🟢 *BUY (LONG)*' : '🔴 *SELL (SHORT)*';
+  const badge = tag ? `  \`${tag}\`` : '';
 
   const entry = signal.price;
   const risk = Math.max(signal.atr * 1.5, entry * 0.004);
@@ -411,32 +421,26 @@ function createSignalMessage(data) {
   const sentTime = new Date(publishedAt || Date.now()).toLocaleString('en-GB', {
     timeZone: 'Asia/Colombo',
     hour12: true,
-    month: 'short',
-    day: '2-digit',
     hour: '2-digit',
     minute: '2-digit'
   });
 
   return [
-    '⚡ *NOVA SIGNALS*  `PRO`' + (tag ? '  `' + tag + '`' : ''),
-    '══════════════════════',
-    '🪙 *Pair:* ' + symbol + '  |  *' + market + '*',
-    '⏱ *Timeframe:* ' + timeframe + '  |  🕒 ' + sentTime + ' LK',
-    '📌 *Action:* ' + sideBadge,
+    `⚡ *NOVA SIGNALS*  \`PRO\`${badge}`,
+    '────────────────────',
+    `${sideText}  •  *${symbol}*`,
+    `\`${market}\`  •  \`${timeframe}\`  •  *${sentTime} LK*`,
     '',
-    '📍 *Trade Setup*',
-    '• *Entry:* ' + formatPrice(entry),
-    '• *Stop Loss:* ' + formatPrice(sl),
-    '• *TP 1:* ' + formatPrice(tp1),
-    '• *TP 2:* ' + formatPrice(tp2),
-    '• *TP 3:* ' + formatPrice(tp3),
+    `🎯 *Entry:* \`${formatPrice(entry)}\``,
+    `🛑 *SL:* \`${formatPrice(sl)}\`  _(${formatPct(sl - entry, entry)})_`,
+    `✅ *TP1:* \`${formatPrice(tp1)}\`  _(${formatPct(tp1 - entry, entry)})_`,
+    `✅ *TP2:* \`${formatPrice(tp2)}\`  _(${formatPct(tp2 - entry, entry)})_`,
+    `✅ *TP3:* \`${formatPrice(tp3)}\`  _(${formatPct(tp3 - entry, entry)})_`,
     '',
-    '📊 *Technical Snapshot*',
-    '• *Score:* ' + signal.score + '/100  |  *RSI:* ' + signal.rsi.toFixed(2),
-    '• *Risk/Reward:* 1 : 1.5',
+    `📈 *Score:* \`${signal.score}/100\`  •  *RSI:* \`${signal.rsi.toFixed(1)}\`  •  *R:R:* \`1:1.5\``,
     '',
-    '⚠️ _Automated TA alert — manage risk properly._',
-    '══════════════════════',
+    '⚠️ _TA alert only — manage your own risk._',
+    '────────────────────',
     '✦ *Dev Sasiya* • _NOVA SIGNALS_'
   ].join('\n');
 }
@@ -445,11 +449,98 @@ function createCountdownMessage(remainingMs, lastPairLabel) {
   const ready = remainingMs <= 0;
   return [
     ready ? '✅ *NOVA SIGNALS — SLOT OPEN*' : '⏳ *NOVA SIGNALS — NEXT SIGNAL TIMER*',
-    '• *Last Pair:* ' + (lastPairLabel || 'N/A'),
-    '• *Countdown:* `' + formatRemaining(remainingMs) + '`',
-    '• *Interval:* 1 signal per ' + (SIGNAL_COOLDOWN_MS / 60000).toFixed(0) + 'm',
+    `• *Last Pair:* ${lastPairLabel || 'N/A'}`,
+    `• *Countdown:* \`${formatRemaining(remainingMs)}\``,
+    `• *Interval:* 1 signal per ${(SIGNAL_COOLDOWN_MS / 60000).toFixed(0)}m`,
     '✦ *Dev Sasiya*'
   ].join('\n');
+}
+
+async function buildLiveChartBuffer(candles, meta) {
+  const recent = candles.slice(-40);
+  const labels = recent.map(c =>
+    new Date(c.time).toLocaleTimeString('en-GB', {
+      timeZone: 'Asia/Colombo',
+      hour: '2-digit',
+      minute: '2-digit'
+    })
+  );
+
+  const closes = recent.map(c => c.close);
+  const ema20Series = [];
+  const ema50Series = [];
+
+  let e20 = closes[0];
+  let e50 = closes[0];
+  for (const v of closes) {
+    e20 = v * (2 / 21) + e20 * (1 - 2 / 21);
+    e50 = v * (2 / 51) + e50 * (1 - 2 / 51);
+    ema20Series.push(Number(e20.toFixed(6)));
+    ema50Series.push(Number(e50.toFixed(6)));
+  }
+
+  const config = {
+    type: 'line',
+    data: {
+      labels,
+      datasets: [
+        {
+          label: `${meta.symbol} (${meta.timeframe})`,
+          data: closes,
+          borderColor: meta.side === 'BUY' ? '#00e676' : '#ff5252',
+          borderWidth: 2.5,
+          pointRadius: 0,
+          fill: false
+        },
+        {
+          label: 'EMA 20',
+          data: ema20Series,
+          borderColor: '#29b6f6',
+          borderWidth: 1.5,
+          pointRadius: 0,
+          fill: false
+        },
+        {
+          label: 'EMA 50',
+          data: ema50Series,
+          borderColor: '#ffb300',
+          borderWidth: 1.5,
+          pointRadius: 0,
+          fill: false
+        }
+      ]
+    },
+    options: {
+      plugins: {
+        title: {
+          display: true,
+          text: `NOVA SIGNALS • ${meta.symbol} ${meta.side} • Dev Sasiya`,
+          color: '#ffffff'
+        },
+        legend: { labels: { color: '#cfd8dc' } }
+      },
+      scales: {
+        x: { ticks: { color: '#90a4ae', maxTicksLimit: 8 } },
+        y: { ticks: { color: '#90a4ae' } }
+      }
+    }
+  };
+
+  const res = await fetch('https://quickchart.io/chart', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      backgroundColor: '#0b0f19',
+      width: 900,
+      height: 500,
+      format: 'png',
+      chart: config
+    }),
+    signal: AbortSignal.timeout(12000)
+  });
+
+  if (!res.ok) throw new Error(`Chart HTTP ${res.status}`);
+  return Buffer.from(await res.arrayBuffer());
 }
 
 let sock;
@@ -484,7 +575,6 @@ async function sendOrEditCountdown(channelJid, unlockAt, forceNew = false) {
     }
   }
 
-  // Fallback: send a separate countdown message if channel edit is unsupported
   try {
     const sent = await sock.sendMessage(channelJid, { text });
     countdownMsgKey = sent?.key || null;
@@ -511,7 +601,7 @@ function startSeparateCountdown(channelJid, publishedAt) {
   }, COUNTDOWN_EDIT_INTERVAL_MS);
 }
 
-async function publishSignal(market, symbol, timeframe, signal, options = {}) {
+async function publishSignal(market, symbol, timeframe, signal, candles, options = {}) {
   const { bypassDedup = false, tag = '' } = options;
   const channel = await ensureChannelConfigured(sock);
 
@@ -561,18 +651,33 @@ async function publishSignal(market, symbol, timeframe, signal, options = {}) {
     tag
   };
 
+  const caption = createSignalMessage(payload);
+
   try {
-    // 1. Separate clean signal card (never edited)
-    await sock.sendMessage(channel, {
-      text: createSignalMessage(payload)
-    });
+    if (ENABLE_CHART_IMAGE && Array.isArray(candles) && candles.length >= 10) {
+      try {
+        const chartBuffer = await buildLiveChartBuffer(candles, {
+          symbol,
+          timeframe,
+          side: signal.side
+        });
+        await sock.sendMessage(channel, {
+          image: chartBuffer,
+          caption
+        });
+      } catch (chartErr) {
+        console.error('CHART FALLBACK TO TEXT:', chartErr.message);
+        await sock.sendMessage(channel, { text: caption });
+      }
+    } else {
+      await sock.sendMessage(channel, { text: caption });
+    }
 
     lastSignalSentAt = now;
     lastPairLabel = `${market}:${symbol}:${timeframe}:${signal.side}`;
     bootSignalSent = true;
     console.log('SIGNAL PUBLISHED:', key);
 
-    // 2. Separate countdown message (edits every 60s)
     startSeparateCountdown(channel, now);
     return true;
   } catch (error) {
@@ -616,12 +721,12 @@ async function scanMarkets() {
 
             if (signal.score >= MIN_SCORE) {
               if (!bestCandidate || signal.score > bestCandidate.signal.score) {
-                bestCandidate = { market, symbol, timeframe, signal };
+                bestCandidate = { market, symbol, timeframe, signal, candles };
               }
             }
 
             if (!bestFallback || signal.score > bestFallback.signal.score) {
-              bestFallback = { market, symbol, timeframe, signal };
+              bestFallback = { market, symbol, timeframe, signal, candles };
             }
           } catch (error) {
             console.error(`SCAN ERROR ${market} ${symbol} ${timeframe}:`, error.message);
@@ -631,28 +736,26 @@ async function scanMarkets() {
     }
 
     if (cooldownReady || isFirstBootScan) {
-      if (bestCandidate) {
-        await publishSignal(
-          bestCandidate.market,
-          bestCandidate.symbol,
-          bestCandidate.timeframe,
-          bestCandidate.signal,
+      const target = bestCandidate || (allowAutoSignal ? bestFallback : null);
+
+      if (!target) {
+        console.log('SKIP SIGNAL: No candles/candidates returned in this scan.');
+      } else {
+        const sent = await publishSignal(
+          target.market,
+          target.symbol,
+          target.timeframe,
+          target.signal,
+          target.candles,
           {
             bypassDedup: isFirstBootScan || AUTO_SIGNAL_EVERY_10M,
-            tag: isFirstBootScan ? 'BOOT' : ''
+            tag: isFirstBootScan ? 'BOOT' : (bestCandidate ? '' : '10M')
           }
         );
-      } else if (allowAutoSignal && bestFallback) {
-        await publishSignal(
-          bestFallback.market,
-          bestFallback.symbol,
-          bestFallback.timeframe,
-          bestFallback.signal,
-          {
-            bypassDedup: true,
-            tag: isFirstBootScan ? 'BOOT' : '10M'
-          }
-        );
+
+        if (!sent) {
+          console.log('SKIP SIGNAL: publishSignal returned false (check channel/cooldown).');
+        }
       }
     }
 
