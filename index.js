@@ -19,9 +19,11 @@ const MONGODB_URI = (
 ).trim();
 const OWNER_NUMBER = (process.env.OWNER_NUMBER || '').replace(/\D/g, '');
 const FORCE_RESET_AUTH = process.env.RESET_AUTH === 'true';
+const ENABLE_FUTURES = process.env.ENABLE_FUTURES === 'true';
 
 const SCAN_INTERVAL = 20000;
 const MIN_SCORE = 75;
+const MARKETS = ENABLE_FUTURES ? ['SPOT', 'FUTURES'] : ['SPOT'];
 
 const SYMBOLS = [
   'BTCUSDT',
@@ -458,7 +460,7 @@ async function scanMarkets() {
   scanning = true;
 
   try {
-    for (const market of ['SPOT', 'FUTURES']) {
+    for (const market of MARKETS) {
       for (const symbol of SYMBOLS) {
         for (const timeframe of TIMEFRAMES) {
           try {
@@ -501,7 +503,7 @@ function startScanner() {
 
   scannerStarted = true;
 
-  console.log('NOVA SCANNER STARTED: 20 SECONDS');
+  console.log(`NOVA SCANNER STARTED: 20 SECONDS (${MARKETS.join(' + ')})`);
 
   scanMarkets();
 
@@ -586,7 +588,7 @@ async function handleMessage(message) {
         '⚡ NOVA SIGNALS',
         'Status: ONLINE',
         'Scanner: 20 seconds',
-        'Markets: SPOT + FUTURES',
+        `Markets: ${MARKETS.join(' + ')}`,
         'Timeframes: ALL',
         `Channel: ${channel || 'NOT ADDED'}`
       ].join('\n')
