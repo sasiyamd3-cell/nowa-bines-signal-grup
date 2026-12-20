@@ -1,3 +1,4 @@
+import http from 'node:http';
 import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
@@ -20,8 +21,9 @@ const MONGODB_URI = (
 const OWNER_NUMBER = (process.env.OWNER_NUMBER || '').replace(/\D/g, '');
 const FORCE_RESET_AUTH = process.env.RESET_AUTH === 'true';
 const ENABLE_FUTURES = process.env.ENABLE_FUTURES === 'true';
+const PORT = Number(process.env.PORT) || 0;
 
-const SCAN_INTERVAL = 20000;
+const SCAN_INTERVAL = Number(process.env.SCAN_INTERVAL) || 60000;
 const MIN_SCORE = 75;
 const MARKETS = ENABLE_FUTURES ? ['SPOT', 'FUTURES'] : ['SPOT'];
 
@@ -35,7 +37,6 @@ const SYMBOLS = [
 ];
 
 const TIMEFRAMES = [
-  '1m',
   '5m',
   '15m',
   '1h',
@@ -43,12 +44,62 @@ const TIMEFRAMES = [
   '1d'
 ];
 
+// =====================================
+// PROCESS GUARDS (SIGNAL / RETRY CRASHES)
+// =====================================
+
+process.on('uncaughtException', err => {
+  const msg = err?.message || '';
+  if (
+    msg.includes('bad-request') ||
+    err?.name === 'MessageCounterError' ||
+    msg.includes('Key used already')
+  ) {
+    console.error('IGNORED SIGNAL/RETRY ERROR:', msg);
+    return;
+  }
+  console.error('UNCAUGHT EXCEPTION:', err);
+});
+
+process.on('unhandledRejection', err => {
+  const msg = err?.message || String(err || '');
+  console.error('UNHANDLED REJECTION:', msg);
+});
+
 const missingEnv = [];
 if (!MONGODB_URI) missingEnv.push('MONGODB_URI (or MONGO_URI)');
 if (!OWNER_NUMBER) missingEnv.push('OWNER_NUMBER');
 
 if (missingEnv.length) {
   throw new Error(`Missing ENV: ${missingEnv.join(', ')}`);
+}
+
+// =====================================
+// LIGHTWEIGHT HEALTH SERVER
+// =====================================
+
+let waConnected = false;
+
+if (PORT > 0) {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/health' || req.url === '/') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        service: 'NOVA_SIGNALS',
+        status: 'ok',
+        whatsapp: waConnected ? 'online' : 'connecting',
+        markets: MARKETS
+      }));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end('Not Found');
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`HTTP HEALTH SERVER LISTENING ON PORT ${PORT}`);
+  });
 }
 
 // =====================================
@@ -397,14 +448,20 @@ function createSignalMessage(data) {
 // =====================================
 
 let sock;
+let channelWarningLogged = false;
 
 async function publishSignal(market, symbol, timeframe, signal) {
   const channel = await getChannel();
 
   if (!channel) {
-    console.log('Channel not configured.');
+    if (!channelWarningLogged) {
+      channelWarningLogged = true;
+      console.log('Channel not configured. Send .channel <invite_link> to owner chat.');
+    }
     return;
   }
+
+  channelWarningLogged = false;
 
   const key = [
     market,
@@ -452,7 +509,7 @@ async function publishSignal(market, symbol, timeframe, signal) {
 // =====================================
 
 let scanning = false;
-let scannerStarted = false;
+let scannerTimer = null;
 
 async function scanMarkets() {
   if (scanning || !sock?.user) return;
@@ -499,15 +556,13 @@ async function scanMarkets() {
 }
 
 function startScanner() {
-  if (scannerStarted) return;
+  if (scannerTimer) return;
 
-  scannerStarted = true;
-
-  console.log(`NOVA SCANNER STARTED: 20 SECONDS (${MARKETS.join(' + ')})`);
+  console.log(`NOVA SCANNER STARTED: ${SCAN_INTERVAL / 1000}s (${MARKETS.join(' + ')})`);
 
   scanMarkets();
 
-  setInterval(scanMarkets, SCAN_INTERVAL);
+  scannerTimer = setInterval(scanMarkets, SCAN_INTERVAL);
 }
 
 // =====================================
@@ -564,6 +619,8 @@ async function handleMessage(message) {
         metadata.name || 'NOVA SIGNALS'
       );
 
+      channelWarningLogged = false;
+
       await sock.sendMessage(jid, {
         text:
           '✅ NOVA SIGNALS CHANNEL ADDED!\n\n' +
@@ -587,9 +644,9 @@ async function handleMessage(message) {
       text: [
         '⚡ NOVA SIGNALS',
         'Status: ONLINE',
-        'Scanner: 20 seconds',
+        `Scanner: ${SCAN_INTERVAL / 1000}s`,
         `Markets: ${MARKETS.join(' + ')}`,
-        'Timeframes: ALL',
+        `Timeframes: ${TIMEFRAMES.join(', ')}`,
         `Channel: ${channel || 'NOT ADDED'}`
       ].join('\n')
     });
@@ -615,6 +672,7 @@ async function handleMessage(message) {
 let reconnecting = false;
 let authResetDone = false;
 let lastQr = '';
+const retryCounterCache = new Map();
 
 async function connectWhatsApp() {
   const { state, saveCreds } = await useMongoAuthState();
@@ -626,7 +684,23 @@ async function connectWhatsApp() {
     auth: state,
     logger,
     browser: ['NOVA SIGNALS', 'Chrome', '1.0.0'],
-    syncFullHistory: false
+    syncFullHistory: false,
+    markOnlineOnConnect: false,
+    retryRequestDelayMs: 250,
+    maxMsgRetryCount: 3,
+    msgRetryCounterCache: {
+      get: key => retryCounterCache.get(key),
+      set: (key, val) => {
+        if (retryCounterCache.size > 500) {
+          const oldestKey = retryCounterCache.keys().next().value;
+          retryCounterCache.delete(oldestKey);
+        }
+        retryCounterCache.set(key, val);
+      },
+      del: key => retryCounterCache.delete(key),
+      flushAll: () => retryCounterCache.clear()
+    },
+    getMessage: async () => undefined
   });
 
   sock = currentSock;
@@ -657,6 +731,7 @@ async function connectWhatsApp() {
     }
 
     if (connection === 'open') {
+      waConnected = true;
       lastQr = '';
       authResetDone = false;
       console.log('================================');
@@ -669,6 +744,7 @@ async function connectWhatsApp() {
     }
 
     if (connection === 'close') {
+      waConnected = false;
       const code =
         lastDisconnect?.error?.output?.statusCode;
 
