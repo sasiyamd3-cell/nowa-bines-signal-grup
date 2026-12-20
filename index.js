@@ -31,7 +31,7 @@ const CHANNEL_INVITE_LINK = (
 ).trim();
 const CHANNEL_JID_ENV = (process.env.CHANNEL_JID || '').trim();
 
-const SCAN_INTERVAL = Number(process.env.SCAN_INTERVAL) || 60000;
+const SCAN_INTERVAL = Number(process.env.SCAN_INTERVAL) || 600000;
 const MIN_SCORE = 75;
 const MARKETS = ENABLE_FUTURES ? ['SPOT', 'FUTURES'] : ['SPOT'];
 
@@ -472,14 +472,19 @@ function analyze(candles) {
 // =====================================
 
 function formatPrice(value) {
-  return Number(value).toPrecision(8)
-    .replace(/\.?0+$/, '');
+  const num = Number(value);
+  if (!Number.isFinite(num)) return String(value);
+  if (num >= 1000) return num.toFixed(2);
+  if (num >= 1) return num.toFixed(4);
+  return num.toPrecision(6).replace(/\.?0+$/, '');
 }
 
 function createSignalMessage(data) {
   const { market, symbol, timeframe, signal } = data;
 
-  const direction = signal.side === 'BUY' ? 1 : -1;
+  const isBuy = signal.side === 'BUY';
+  const direction = isBuy ? 1 : -1;
+  const sideBadge = isBuy ? '🟢 *BUY (LONG)*' : '🔴 *SELL (SHORT)*';
 
   const entry = signal.price;
   const risk = signal.atr * 1.5;
@@ -489,28 +494,36 @@ function createSignalMessage(data) {
   const tp2 = entry + direction * risk * 2;
   const tp3 = entry + direction * risk * 3;
 
+  const nowSriLanka = new Date().toLocaleString('en-GB', {
+    timeZone: 'Asia/Colombo',
+    hour12: true,
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+
   return [
-    '⚡ *NOVA SIGNALS*',
-    '━━━━━━━━━━━━━━━━━━',
-    `📊 *${symbol}*`,
-    `🌐 Market: ${market}`,
-    `⏱ Timeframe: ${timeframe}`,
+    '⚡ *NOVA SIGNALS*  `PRO`',
+    '══════════════════════',
+    `🪙 *Pair:* `${symbol}`  |  *${market}*`,
+    `⏱ *Timeframe:* `${timeframe}`  |  🕒 `${nowSriLanka} LK`',
+    `📌 *Action:* ${sideBadge}`,
     '',
-    `📍 Signal: *${signal.side}*`,
+    '📍 *Trade Setup*',
+    `• *Entry:* `${formatPrice(entry)}``,
+    `• *Stop Loss:* `${formatPrice(sl)}``,
+    `• *TP 1:* `${formatPrice(tp1)}``,
+    `• *TP 2:* `${formatPrice(tp2)}``,
+    `• *TP 3:* `${formatPrice(tp3)}``,
     '',
-    `💰 Entry: ${formatPrice(entry)}`,
-    `🛑 Stop Loss: ${formatPrice(sl)}`,
-    `🎯 TP 1: ${formatPrice(tp1)}`,
-    `🎯 TP 2: ${formatPrice(tp2)}`,
-    `🎯 TP 3: ${formatPrice(tp3)}`,
+    '📊 *Technical Snapshot*',
+    `• *Score:* `${signal.score}/100`  |  *RSI:* `${signal.rsi.toFixed(2)}``,
+    '• *Risk/Reward:* `1 : 1.5`',
     '',
-    `📈 Analysis Score: ${signal.score}/100`,
-    `RSI: ${signal.rsi.toFixed(2)}`,
-    '',
-    '⚠️ Automated technical analysis.',
-    'Not a guaranteed prediction.',
-    '━━━━━━━━━━━━━━━━━━',
-    '_NOVA SIGNALS | Market Intelligence_'
+    '⚠️ _Automated TA alert — manage risk properly._',
+    '══════════════════════',
+    '✦ *Dev Sasiya* • _NOVA SIGNALS_'
   ].join('\n');
 }
 
@@ -695,10 +708,10 @@ async function handleMessage(message) {
 
       await sock.sendMessage(jid, {
         text:
-          '✅ NOVA SIGNALS CHANNEL ADDED!\n\n' +
-          `Channel: ${metadata?.name || 'WhatsApp Channel'}\n` +
-          `Channel ID: ${channelJid}\n\n` +
-          'Automatic signal publishing is enabled.'
+          '✅ *NOVA SIGNALS CHANNEL ADDED!*\n\n' +
+          `• *Channel:* ${metadata?.name || 'WhatsApp Channel'}\n` +
+          `• *ID:* \`${channelJid}\`\n\n` +
+          '✦ *Dev Sasiya*'
       });
 
       console.log('CHANNEL ADDED:', channelJid);
@@ -714,12 +727,13 @@ async function handleMessage(message) {
 
     await sock.sendMessage(jid, {
       text: [
-        '⚡ NOVA SIGNALS',
-        'Status: ONLINE',
-        `Scanner: ${SCAN_INTERVAL / 1000}s`,
-        `Markets: ${MARKETS.join(' + ')}`,
-        `Timeframes: ${TIMEFRAMES.join(', ')}`,
-        `Channel: ${channel || 'NOT ADDED'}`
+        '⚡ *NOVA SIGNALS*',
+        '• *Status:* ONLINE',
+        `• *Scanner:* ${SCAN_INTERVAL / 1000}s`,
+        `• *Markets:* ${MARKETS.join(' + ')}`,
+        `• *Timeframes:* ${TIMEFRAMES.join(', ')}`,
+        `• *Channel:* ${channel || 'NOT ADDED'}`,
+        '✦ *Dev Sasiya*'
       ].join('\n')
     });
   }
@@ -727,11 +741,13 @@ async function handleMessage(message) {
   if (body === '.help') {
     await sock.sendMessage(jid, {
       text: [
-        '⚡ NOVA SIGNALS COMMANDS',
+        '⚡ *NOVA SIGNALS COMMANDS*',
         '',
-        '.channel CHANNEL_INVITE_LINK',
-        '.status',
-        '.help'
+        '• `.channel CHANNEL_INVITE_LINK`',
+        '• `.status`',
+        '• `.help`',
+        '',
+        '✦ *Dev Sasiya*'
       ].join('\n')
     });
   }
